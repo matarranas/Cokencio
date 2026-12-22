@@ -1,0 +1,336 @@
+use crate::{Error, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use rand::{rngs::OsRng, RngCore};
+use reqwest::{Client, Url};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::{sync::Arc, time::Duration};
+use zeroize::Zeroizing;
+
+const AUTHORIZATION: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+const TOKEN: &str = "https://oauth2.googleapis.com/token";
+const SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+
+/// Implementations must use the platform's protected credential store.
+pub trait TokenVault: Send + Sync + 'static {
+    fn load(&self) -> Result<Option<Zeroizing<String>>>;
+    fn save(&self, token: &str) -> Result<()>;
+    fn delete(&self) -> Result<()>;
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub struct NativeVault {
+    service: String,
+    profile: String,
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+impl NativeVault {
+    pub fn new(service: String, profile: String) -> Self {
+        Self { service, profile }
+    }
+
+    fn entry(&self) -> Result<keyring::Entry> {
+        keyring::Entry::new(&self.service, &self.profile).map_err(|_| Error::Vault)
+    }
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+impl TokenVault for NativeVault {
+    fn load(&self) -> Result<Option<Zeroizing<String>>> {
+        match self.entry()?.get_password() {
+            Ok(token) => Ok(Some(Zeroizing::new(token))),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(_) => Err(Error::Vault),
+        }
+    }
+
+    fn save(&self, token: &str) -> Result<()> {
+        self.entry()?.set_password(token).map_err(|_| Error::Vault)
+    }
+
+    fn delete(&self) -> Result<()> {
+        match self.entry()?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(_) => Err(Error::Vault),
+        }
+    }
+}
+
+pub struct OAuthClient {
+    http: Client,
+    client_id: String,
+    client_secret: Option<Zeroizing<String>>,
+    vault: Arc<dyn TokenVault>,
+}
+
+pub struct Authorization {
+    pub url: Url,
+    redirect: Url,
+    verifier: Zeroizing<String>,
+    state: Zeroizing<String>,
+}
+
+type Secret = Zeroizing<String>;
+
+#[derive(Deserialize)]
+struct WireTokens {
+    access_token: String,
+    refresh_token: Option<String>,
+    scope: Option<String>,
+}
+
+pub(super) fn random_string() -> Result<String> {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    OsRng
+        .try_fill_bytes(&mut *bytes)
+        .map_err(|_| Error::Invalid("OS randomness unavailable"))?;
+    Ok(URL_SAFE_NO_PAD.encode(*bytes))
+}
+
+impl OAuthClient {
+    pub fn new(
+        client_id: String,
+        client_secret: Option<Zeroizing<String>>,
+        vault: Arc<dyn TokenVault>,
+    ) -> Result<Self> {
+        if client_id.trim().is_empty() {
+            return Err(Error::Invalid("falta el ID del cliente OAuth externo"));
+        }
+        let http = Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
+            .map_err(|error| super::network_error("Preparar OAuth de Google", &error))?;
+        Ok(Self {
+            http,
+            client_id,
+            client_secret,
+            vault,
+        })
+    }
+
+    pub fn begin(&self, redirect: Url) -> Result<Authorization> {
+        if redirect.cannot_be_a_base()
+            || redirect.query().is_some()
+            || redirect.fragment().is_some()
+            || !redirect.username().is_empty()
+            || redirect.password().is_some()
+        {
+            return Err(Error::Invalid("URI de retorno de OAuth inválida"));
+        }
+        let verifier = Zeroizing::new(random_string()?);
+        let state = Zeroizing::new(random_string()?);
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut url = Url::parse(AUTHORIZATION)
+            .map_err(|_| Error::Invalid("URL de autorización de Google inválida"))?;
+        url.query_pairs_mut().extend_pairs([
+            ("client_id", self.client_id.as_str()),
+            ("redirect_uri", redirect.as_str()),
+            ("response_type", "code"),
+            ("scope", SCOPE),
+            ("access_type", "offline"),
+            ("prompt", "consent"),
+            ("state", state.as_str()),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+        ]);
+        Ok(Authorization {
+            url,
+            redirect,
+            verifier,
+            state,
+        })
+    }
+
+    pub async fn finish(&self, authorization: Authorization, callback: &Url) -> Result<()> {
+        let code = authorization.validate_callback(callback)?;
+        let (_, refresh) = self
+            .token([
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("redirect_uri", authorization.redirect.as_str()),
+                ("code_verifier", authorization.verifier.as_str()),
+            ])
+            .await?;
+        let refresh = refresh.ok_or(Error::Permission)?;
+        self.save(refresh).await
+    }
+
+    pub async fn disconnect(&self) -> Result<()> {
+        let vault = self.vault.clone();
+        tokio::task::spawn_blocking(move || vault.delete()).await?
+    }
+
+    pub(super) async fn access_token(&self) -> Result<Zeroizing<String>> {
+        let vault = self.vault.clone();
+        let refresh = tokio::task::spawn_blocking(move || vault.load())
+            .await??
+            .ok_or(Error::Unlinked)?;
+        let (access, rotated) = self
+            .token([
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh.as_str()),
+            ])
+            .await?;
+        if let Some(rotated) = rotated {
+            self.save(rotated).await?;
+        }
+        Ok(access)
+    }
+
+    async fn save(&self, refresh: Zeroizing<String>) -> Result<()> {
+        let vault = self.vault.clone();
+        tokio::task::spawn_blocking(move || vault.save(refresh.as_str())).await?
+    }
+
+    async fn token<const N: usize>(
+        &self,
+        pairs: [(&str, &str); N],
+    ) -> Result<(Secret, Option<Secret>)> {
+        let mut form = Vec::from(pairs);
+        form.push(("client_id", self.client_id.as_str()));
+        if let Some(secret) = &self.client_secret {
+            form.push(("client_secret", secret.as_str()));
+        }
+        let response = self
+            .http
+            .post(TOKEN)
+            .form(&form)
+            .send()
+            .await
+            .map_err(|error| super::network_error("Obtener acceso a Google", &error))?;
+        if matches!(response.status().as_u16(), 400 | 401 | 403) {
+            return Err(Error::Permission);
+        }
+        let result: WireTokens = super::successful(response)?
+            .json()
+            .await
+            .map_err(|error| super::network_error("Leer la respuesta de OAuth", &error))?;
+        let access = Zeroizing::new(result.access_token);
+        let refresh = result.refresh_token.map(Zeroizing::new);
+        if access.is_empty()
+            || refresh.as_ref().is_some_and(|token| token.is_empty())
+            || result
+                .scope
+                .is_some_and(|scope| !scope.split_ascii_whitespace().any(|entry| entry == SCOPE))
+        {
+            return Err(Error::Permission);
+        }
+        Ok((access, refresh))
+    }
+
+    /// Bind before invoking the system browser. The caller controls browser launch.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub async fn authorize_desktop(
+        &self,
+        open_browser: impl FnOnce(&Url) -> Result<()>,
+    ) -> Result<()> {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt},
+            net::TcpListener,
+            time::timeout,
+        };
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let redirect = Url::parse(&format!("http://{}/oauth/callback", listener.local_addr()?))
+            .map_err(|_| Error::Invalid("dirección de retorno local inválida"))?;
+        let authorization = self.begin(redirect.clone())?;
+        open_browser(&authorization.url)?;
+        timeout(Duration::from_secs(180), async {
+            loop {
+                let (mut stream, _) = listener.accept().await?;
+                let request = timeout(Duration::from_secs(3), async {
+                    use tokio::io::AsyncReadExt;
+                    let mut reader = tokio::io::BufReader::new((&mut stream).take(8192));
+                    let mut line = String::new();
+                    reader.read_line(&mut line).await?;
+                    Ok::<_, std::io::Error>(line)
+                }).await;
+                let Ok(Ok(request)) = request else { continue; };
+                let mut parts = request.split_ascii_whitespace();
+                let callback = match (parts.next(), parts.next()) {
+                    (Some("GET"), Some(path)) if path.starts_with("/oauth/callback?") => redirect.join(path).ok(),
+                    _ => None,
+                };
+                let Some(callback) = callback.filter(|url| authorization.matches_callback(url)) else {
+                    let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
+                    continue;
+                };
+                let result = self.finish(authorization, &callback).await;
+                let body = if result.is_ok() { "Drive conectado. Vuelve a Cokencio." } else { "No se pudo conectar Drive. Vuelve a Cokencio." };
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(reply.as_bytes()).await;
+                return result;
+            }
+        }).await.map_err(|_| Error::Permission)?
+    }
+}
+
+impl Authorization {
+    fn matches_callback(&self, url: &Url) -> bool {
+        let mut base = url.clone();
+        base.set_query(None);
+        let mut states = url.query_pairs().filter(|(key, _)| key == "state");
+        base == self.redirect
+            && states
+                .next()
+                .is_some_and(|(_, state)| state == self.state.as_str())
+            && states.next().is_none()
+    }
+
+    fn validate_callback(&self, url: &Url) -> Result<Zeroizing<String>> {
+        if !self.matches_callback(url) || url.query_pairs().any(|(key, _)| key == "error") {
+            return Err(Error::Permission);
+        }
+        let mut codes = url.query_pairs().filter(|(key, _)| key == "code");
+        match (codes.next(), codes.next()) {
+            (Some((_, code)), None) if !code.is_empty() => Ok(Zeroizing::new(code.into_owned())),
+            _ => Err(Error::Permission),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Stub;
+
+    impl TokenVault for Stub {
+        fn load(&self) -> Result<Option<Zeroizing<String>>> {
+            Ok(None)
+        }
+        fn save(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn delete(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn pkce_validates_state_and_origin() {
+        let client = OAuthClient::new("test".into(), None, Arc::new(Stub)).unwrap();
+        let redirect = Url::parse("http://127.0.0.1:2000/oauth/callback").unwrap();
+        let authorization = client.begin(redirect.clone()).unwrap();
+        let params: std::collections::BTreeMap<_, _> = authorization.url.query_pairs().collect();
+        assert_eq!(params["code_challenge_method"], "S256");
+        assert_eq!(
+            params["code_challenge"],
+            URL_SAFE_NO_PAD.encode(Sha256::digest(authorization.verifier.as_bytes()))
+        );
+        assert_eq!(params["scope"], SCOPE);
+        let mut callback = redirect;
+        callback
+            .query_pairs_mut()
+            .append_pair("state", &params["state"])
+            .append_pair("code", "value");
+        assert_eq!(
+            authorization.validate_callback(&callback).unwrap().as_str(),
+            "value"
+        );
+        callback.set_port(Some(2001)).unwrap();
+        assert!(authorization.validate_callback(&callback).is_err());
+    }
+}

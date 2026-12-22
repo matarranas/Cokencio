@@ -1,0 +1,16 @@
+{
+  "importFolder": null,
+  "autoListen": true,
+  "smartPaste": true,
+  "initialView": "Resumida",
+  "detailColumns": 4,
+  "volumePercent": 80,
+  "tones": {"principal": null, "auxiliar": null, "ayudante": null},
+  "warningMinutes": [],
+  "audioIntervalSeconds": 2,
+  "muteAll": false,
+  "pauseWarnings": false,
+  "speechAlerts": false,
+  "colors": {"action": "#10B981", "imminent": "#F59E0B", "accelerated": "#06B6D4", "normal": "#64748B"},
+  "sync": {"enabled": false}
+}

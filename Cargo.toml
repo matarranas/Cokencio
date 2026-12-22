@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/cokencio-domain", "crates/cokencio-storage", "crates/cokencio-ui"]
+resolver = "2"
