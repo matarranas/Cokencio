@@ -2061,8 +2061,12 @@ fn settings_form(app: &mut App, ui: &mut Ui, s: &Snapshot) {
                         || s.config.extra.contains_key(OAUTH_CLIENT_ID_KEY);
                     ui.horizontal_wrapped(|ui| {
                         let (label, color) = super::drive(s.drive);
-                        ui.colored_label(color, if configured { label.trim_start_matches("Drive · ") } else { "Sin configurar" });
-                        let busy = matches!(s.drive, cokencio_storage::drive::Status::Conectando | cokencio_storage::drive::Status::Sincronizando);
+                        let label = if s.drive_disconnecting { "Desconectando" } else if configured {
+                            label.trim_start_matches("Drive · ")
+                        } else { "Sin configurar" };
+                        ui.colored_label(color, label);
+                        let busy = s.drive_connecting || s.drive_disconnecting
+                            || matches!(s.drive, cokencio_storage::drive::Status::Conectando | cokencio_storage::drive::Status::Sincronizando);
                         let reconnect = s.config.sync.enabled && matches!(s.drive,
                             cokencio_storage::drive::Status::ErrorPermisos | cokencio_storage::drive::Status::Offline);
                         if configured && (!s.config.sync.enabled || reconnect) && !busy
@@ -2071,6 +2075,12 @@ fn settings_form(app: &mut App, ui: &mut Ui, s: &Snapshot) {
                         }
                         if s.config.sync.enabled && ui.button("Desconectar").clicked() {
                             app.send(Command::DisconnectDrive);
+                        }
+                        if s.drive_connecting && ui.button("Cancelar conexión").clicked() {
+                            app.send(Command::CancelDrive);
+                        }
+                        if s.config.sync.enabled && !busy && ui.button("Sincronizar ahora").clicked() {
+                            app.send(Command::SyncDrive);
                         }
                         ui.hyperlink_to(
                             "Privacidad",

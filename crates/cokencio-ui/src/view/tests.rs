@@ -181,6 +181,7 @@ fn direct_tabs_render_sixteen_rows_after_paste_and_file_import() {
             .is_empty());
     }
     let ctx = Context::default();
+    ctx.set_theme(egui::Theme::Light);
     let wake = ctx.clone();
     let channel = runtime::start(
         Paths {
@@ -193,6 +194,7 @@ fn direct_tabs_render_sixteen_rows_after_paste_and_file_import() {
     )
     .expect("worker");
     let mut app = App::new(&ctx, channel, false);
+    assert_eq!(ctx.theme(), egui::Theme::Dark);
     let start = Instant::now();
     while app.channel.snapshots.borrow().is_none() {
         assert!(start.elapsed() < Duration::from_secs(5));
@@ -215,6 +217,17 @@ fn direct_tabs_render_sixteen_rows_after_paste_and_file_import() {
     assert!(locate(&output, "Pegar", true).is_none());
     automatic.config.smart_paste = false;
     let output = toolbar.run(RawInput::default(), |ctx| app.bar(ctx, Some(&automatic)));
+    assert!(locate(&output, "Pegar", true).is_some());
+    let narrow = RawInput {
+        screen_rect: Some(Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(440.0, 240.0),
+        )),
+        ..Default::default()
+    };
+    let _ = toolbar.run(narrow.clone(), |ctx| app.bar(ctx, Some(&automatic)));
+    let output = toolbar.run(narrow, |ctx| app.bar(ctx, Some(&automatic)));
+    assert!(locate(&output, "Drive · Sin conexión", true).is_some());
     assert!(locate(&output, "Pegar", true).is_some());
     let catalog = app
         .channel

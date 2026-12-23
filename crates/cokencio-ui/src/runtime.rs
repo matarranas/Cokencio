@@ -139,6 +139,8 @@ pub struct Snapshot {
     pub maintenance: Arc<Vec<Maintenance>>,
     pub drive: Status,
     pub drive_available: bool,
+    pub drive_connecting: bool,
+    pub drive_disconnecting: bool,
     pub importing: bool,
     pub clipboard_ready: bool,
     pub lab: Option<scenario::Report>,
@@ -215,6 +217,8 @@ pub enum Command {
     RunScenario(scenario::Options),
     StopScenario,
     ConnectDrive,
+    CancelDrive,
+    SyncDrive,
     ImportDriveClient(PathBuf),
     DriveCallback(String),
     DisconnectDrive,
@@ -329,7 +333,7 @@ fn start_worker(
 }
 
 enum JobEvent {
-    DriveFinished(Result<()>),
+    DriveFinished(Result<bool>),
     DriveDisconnected(Result<()>),
 }
 
@@ -366,6 +370,9 @@ struct Worker {
     #[cfg(target_os = "android")]
     oauth: Option<Arc<OAuthClient>>,
     authorization: Option<Authorization>,
+    drive_cancel: Option<watch::Sender<bool>>,
+    drive_disconnecting: bool,
+    drive_sync_requested: bool,
     device: Arc<dyn Device>,
     platform: Platform,
     drive_jobs: mpsc::Sender<JobEvent>,
@@ -859,6 +866,8 @@ impl Worker {
                 .as_ref()
                 .map_or(Status::Offline, |status| *status.borrow()),
             drive_available: self.drive.is_some(),
+            drive_connecting: self.drive_cancel.is_some() || self.authorization.is_some(),
+            drive_disconnecting: self.drive_disconnecting,
             importing: self.progress.borrow().processing,
             clipboard_ready: self
                 .clipboard_ready
@@ -880,7 +889,7 @@ impl Worker {
             .map_or(tag.as_str(), |account| account.display_name())
     }
 
-    fn load_catalog(&mut self, path: &Path) -> Result<()> {
+    fn load_catalog(&mut self, path: &Path, now: UnixMillis) -> Result<()> {
         let source = std::fs::File::open(path)?;
         let mut document: serde_json::Value =
             serde_json::from_reader(std::io::BufReader::new(source))?;
@@ -898,10 +907,28 @@ impl Worker {
         }
         let mut catalog = self.catalog.as_ref().clone();
         catalog.extend(imported);
-        self.files.save_catalog(&catalog)?;
-        self.catalog = Arc::new(catalog);
-        self.watch_sources();
+        self.edit_catalog(catalog, now)
+    }
+
+    fn edit_catalog(&mut self, catalog: Catalog, now: UnixMillis) -> Result<()> {
+        self.db
+            .edit_catalog(&self.catalog, &catalog, now, &self.rules)?;
+        self.install_catalog(catalog)
+    }
+
+    fn install_catalog(&mut self, catalog: Catalog) -> Result<()> {
+        if *self.catalog != catalog {
+            self.files.save_catalog(&catalog)?;
+            self.catalog = Arc::new(catalog);
+            self.watch_sources();
+        }
         Ok(())
+    }
+
+    fn refresh_synced_catalog(&mut self) -> Result<()> {
+        let mut catalog = self.catalog.as_ref().clone();
+        self.db.apply_synced_catalog(&mut catalog, &self.rules)?;
+        self.install_catalog(catalog)
     }
 
     fn apply_config(&mut self, config: &mut Config) -> Result<()> {
@@ -909,6 +936,14 @@ impl Worker {
             .into_iter()
             .any(|key| config.extra.get(key) != self.config.extra.get(key));
         let replacement = if changed {
+            if self.drive_cancel.is_some()
+                || self.authorization.is_some()
+                || self.drive_disconnecting
+            {
+                return Err(Error::Platform(
+                    "Termina o cancela la conexión antes de cambiar el cliente de Drive.".into(),
+                ));
+            }
             config.sync.enabled = false;
             Some(create_drive(
                 config,
@@ -1060,8 +1095,8 @@ impl Worker {
                 if input.get("data").is_some() {
                     self.files.import_full_backup(&mut self.db, &path, false)?;
                     self.rules = Arc::new(load_profile_rules(&self.files, &self.defaults)?);
-                    self.catalog =
-                        Arc::new(load_catalog_with_defaults(&self.files, &self.defaults)?);
+                    let catalog = load_catalog_with_defaults(&self.files, &self.defaults)?;
+                    self.edit_catalog(catalog, now)?;
                     let (oauth, drive) = create_drive(
                         &self.config,
                         self.device.as_ref(),
@@ -1090,7 +1125,7 @@ impl Worker {
                 return Ok(());
             }
             Command::ImportCatalog(path) => {
-                self.load_catalog(&path)?;
+                self.load_catalog(&path, now)?;
                 self.notice("Catálogo importado");
             }
             Command::Catalog(id, name) => {
@@ -1100,9 +1135,7 @@ impl Worker {
                 } else {
                     catalog.insert(id, name.trim().to_owned());
                 }
-                self.files.save_catalog(&catalog)?;
-                self.catalog = Arc::new(catalog);
-                self.watch_sources();
+                self.edit_catalog(catalog, now)?;
             }
             Command::Correct(tag, correction) => {
                 self.db.correct_inventory(&tag, correction, &self.rules)?;
@@ -1198,15 +1231,30 @@ impl Worker {
                 return Ok(());
             }
             Command::ConnectDrive => return self.connect(),
+            Command::CancelDrive => {
+                self.cancel_drive_login();
+                return Ok(());
+            }
+            Command::SyncDrive => {
+                if self.config.sync.enabled && self.drive.is_some() {
+                    self.db.request_sync()?;
+                    self.drive_sync_requested = true;
+                }
+                return Ok(());
+            }
             Command::ImportDriveClient(path) => return self.import_drive_client(&path),
             Command::DriveCallback(callback) => return self.callback(&callback),
             Command::DisconnectDrive => {
+                self.cancel_drive_login();
+                if self.drive_disconnecting {
+                    return Ok(());
+                }
                 if let Some(drive) = &self.drive {
                     let mut config = self.config.clone();
                     config.sync.enabled = false;
                     self.files.save_config(&config)?;
                     self.config = config;
-                    self.authorization = None;
+                    self.drive_disconnecting = true;
                     let drive = drive.clone();
                     let jobs = self.drive_jobs.clone();
                     tokio::spawn(async move {
@@ -1381,6 +1429,9 @@ impl Worker {
     }
 
     fn connect(&mut self) -> Result<()> {
+        if self.drive_cancel.is_some() || self.authorization.is_some() || self.drive_disconnecting {
+            return Ok(());
+        }
         if self.drive.is_none() {
             let (oauth, drive) = create_drive(
                 &self.config,
@@ -1399,13 +1450,20 @@ impl Worker {
             Platform::Desktop => {
                 let device = self.device.clone();
                 let jobs = self.drive_jobs.clone();
+                let (cancel, mut cancellation) = watch::channel(false);
+                self.drive_cancel = Some(cancel);
                 tokio::spawn(async move {
                     let result = drive
-                        .connect_desktop(move |url| {
-                            device
-                                .open_url(url)
-                                .map_err(|_| cokencio_storage::Error::Permission)
-                        })
+                        .connect_desktop(
+                            move |url| {
+                                device
+                                    .open_url(url)
+                                    .map_err(|_| cokencio_storage::Error::Permission)
+                            },
+                            async move {
+                                let _ = cancellation.wait_for(|&cancelled| cancelled).await;
+                            },
+                        )
                         .await
                         .map_err(Error::from);
                     let _ = jobs.send(JobEvent::DriveFinished(result)).await;
@@ -1434,6 +1492,13 @@ impl Worker {
         Ok(())
     }
 
+    fn cancel_drive_login(&mut self) {
+        self.authorization = None;
+        if let Some(cancel) = &self.drive_cancel {
+            cancel.send_replace(true);
+        }
+    }
+
     fn callback(&mut self, callback: &str) -> Result<()> {
         let drive = self
             .drive
@@ -1445,11 +1510,14 @@ impl Worker {
             .authorization
             .take()
             .ok_or_else(|| Error::Platform("No hay autorización pendiente.".into()))?;
+        let (cancel, _) = watch::channel(false);
+        self.drive_cancel = Some(cancel);
         let jobs = self.drive_jobs.clone();
         tokio::spawn(async move {
             let result = drive
                 .connect(authorization, &callback)
                 .await
+                .map(|()| true)
                 .map_err(Error::from);
             let _ = jobs.send(JobEvent::DriveFinished(result)).await;
         });
@@ -1604,9 +1672,7 @@ fn load_profile_rules(files: &ExternalFiles, defaults: &Path) -> Result<Rules> {
 
 fn load_catalog_with_defaults(files: &ExternalFiles, defaults: &Path) -> Result<Catalog> {
     let mut catalog = files.load_catalog()?;
-    let template = defaults.join("catalogo_es_mx.json");
-    if template.try_exists()? {
-        let bundled: Catalog = serde_json::from_reader(std::fs::File::open(template)?)?;
+    if let Some(bundled) = bundled_catalog(defaults)? {
         let mut changed = false;
         for (id, name) in bundled {
             match catalog.entry(id) {
@@ -1630,6 +1696,16 @@ fn load_catalog_with_defaults(files: &ExternalFiles, defaults: &Path) -> Result<
         }
     }
     Ok(catalog)
+}
+
+fn bundled_catalog(defaults: &Path) -> Result<Option<Catalog>> {
+    let template = defaults.join("catalogo_es_mx.json");
+    if !template.try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_reader(std::fs::File::open(
+        template,
+    )?)?))
 }
 
 fn obsolete_building_label(id: GameId, label: &str) -> bool {
@@ -1660,9 +1736,18 @@ async fn run(
     let files = ExternalFiles::initialize(data, &paths.defaults)?;
     let config = files.load_config()?;
     let rules = Arc::new(load_profile_rules(&files, &paths.defaults)?);
-    let catalog = Arc::new(load_catalog_with_defaults(&files, &paths.defaults)?);
+    let mut catalog = load_catalog_with_defaults(&files, &paths.defaults)?;
     let db_path = data.join("cokencio.sqlite");
-    let db = Database::open(&db_path)?;
+    let mut db = Database::open(&db_path)?;
+    if let Some(bundled) = bundled_catalog(&paths.defaults)? {
+        db.remember_catalog(&catalog, &bundled, &rules)?;
+    }
+    let previous = catalog.clone();
+    db.apply_synced_catalog(&mut catalog, &rules)?;
+    if catalog != previous {
+        files.save_catalog(&catalog)?;
+    }
+    let catalog = Arc::new(catalog);
     let (settings, _) = watch::channel(WatchSettings::from(&config));
     let (watch_stop, watch_rx) = watch::channel(false);
     let (event_sender, events) = mpsc::unbounded_channel();
@@ -1738,6 +1823,9 @@ async fn run(
         #[cfg(target_os = "android")]
         oauth,
         authorization: None,
+        drive_cancel: None,
+        drive_disconnecting: false,
+        drive_sync_requested: false,
         device,
         platform,
         drive_jobs,
@@ -1754,6 +1842,7 @@ async fn run(
     sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sync_task: Option<tokio::task::JoinHandle<cokencio_storage::Result<bool>>> = None;
     let mut quick_retry_used = false;
+    let mut report_sync = false;
     snapshot.send_replace(Some(Arc::new(worker.snapshot(now))));
     (worker.notices.repaint)();
     loop {
@@ -1832,8 +1921,13 @@ async fn run(
                     Some(Ok(Ok(true))) => {
                         quick_retry_used = false;
                         now = utc_now()?;
+                        if let Err(error) = worker.refresh_synced_catalog() {
+                            worker.notices.send(Notice::Error(format!("Catálogo de Drive: {error}")));
+                        }
                         if let Err(error) = worker.refresh(false, now) {
                             worker.notices.send(Notice::Error(format!("Drive: {error}")));
+                        } else if std::mem::take(&mut report_sync) {
+                            worker.notice(format!("Drive sincronizado · {} cuentas", worker.villages.len()));
                         }
                     }
                     Some(Ok(Err(error))) => {
@@ -1855,22 +1949,41 @@ async fn run(
             }
             event = jobs.recv() => {
                 match event {
-                    Some(JobEvent::DriveFinished(Ok(()))) => {
-                        quick_retry_used = false;
-                        worker.config.sync.enabled = true;
-                        worker.files.save_config(&worker.config)?;
-                        sync_tick.reset_immediately();
+                    Some(JobEvent::DriveFinished(result)) => {
+                        let cancelled = worker.drive_cancel.take().is_some_and(|state| *state.borrow());
+                        match result {
+                            Ok(true) if cancelled => {
+                                if let Err(error) = worker.command(Command::DisconnectDrive, now).await {
+                                    worker.notices.send(Notice::Error(error.to_string()));
+                                }
+                            }
+                            Ok(true) => {
+                                quick_retry_used = false;
+                                worker.config.sync.enabled = true;
+                                worker.files.save_config(&worker.config)?;
+                                worker.drive_sync_requested = true;
+                            }
+                            Ok(false) => worker.notice("Conexión con Google cancelada"),
+                            Err(error) if !cancelled => worker.notices.send(Notice::Error(error.to_string())),
+                            Err(_) => {}
+                        }
                     }
                     Some(JobEvent::DriveDisconnected(Ok(()))) => {
+                        worker.drive_disconnecting = false;
                         worker.config.sync.enabled = false;
                         worker.files.save_config(&worker.config)?;
                     }
-                    Some(JobEvent::DriveFinished(Err(error)) | JobEvent::DriveDisconnected(Err(error))) => {
+                    Some(JobEvent::DriveDisconnected(Err(error))) => {
+                        worker.drive_disconnecting = false;
                         worker.notices.send(Notice::Error(error.to_string()));
                     }
                     None => break,
                 }
             }
+        }
+        if std::mem::take(&mut worker.drive_sync_requested) {
+            report_sync = true;
+            sync_tick.reset_immediately();
         }
         snapshot.send_replace(Some(Arc::new(worker.snapshot(now))));
         (worker.notices.repaint)();

@@ -40,6 +40,8 @@ pub enum Error {
     Unlinked,
     #[error("Google requiere autorización o denegó el permiso")]
     Permission,
+    #[error("No se completó la autorización en Google. Puedes iniciar un nuevo intento.")]
+    AuthorizationTimeout,
     #[error("{operation}: {reason}")]
     Network {
         operation: &'static str,

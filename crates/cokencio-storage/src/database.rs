@@ -1,14 +1,18 @@
 use crate::{files, Error, Result};
 use cokencio_domain::{
     Account, AlertHistoryEntry, AlertHistoryKey, Capture, Catalog, Completion, DomainState, Drift,
-    Edit, InventoryCorrection, InventoryRow, Maintenance, Metadata, Rules, Tag, UnixMillis,
+    Edit, GameId, InventoryCorrection, InventoryRow, Maintenance, Metadata, Rules, Tag, UnixMillis,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
-const SCHEMA: i64 = 5;
+const SCHEMA: i64 = 6;
 const BACKUP_FORMAT: u32 = 1;
 const MIGRATIONS: [&str; SCHEMA as usize] = [
     "CREATE TABLE accounts (
@@ -50,6 +54,10 @@ const MIGRATIONS: [&str; SCHEMA as usize] = [
     "CREATE TABLE sync_writer (
         singleton INTEGER PRIMARY KEY CHECK(singleton = 1), writer_id TEXT NOT NULL
      );",
+    "CREATE TABLE sync_catalog (
+        singleton INTEGER PRIMARY KEY CHECK(singleton = 1), names TEXT NOT NULL
+     );
+     INSERT INTO sync_catalog VALUES (1, '{}');",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +83,24 @@ pub struct PendingSync {
     pub generation: i64,
     pub attempts: u32,
     pub retry_at: UnixMillis,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct CatalogName {
+    revision: UnixMillis,
+    name: Option<String>,
+}
+
+pub(crate) type SyncCatalog = BTreeMap<GameId, CatalogName>;
+
+pub(crate) fn merge_catalog(target: &mut SyncCatalog, source: &SyncCatalog, rules: &Rules) {
+    for (&id, incoming) in source {
+        if rules.catalog_item_visible(id)
+            && target.get(&id).is_none_or(|current| incoming > current)
+        {
+            target.insert(id, incoming.clone());
+        }
+    }
 }
 
 pub struct Database {
@@ -485,6 +511,78 @@ impl Database {
             .optional()?)
     }
 
+    pub fn remember_catalog(
+        &mut self,
+        local: &Catalog,
+        bundled: &Catalog,
+        rules: &Rules,
+    ) -> Result<()> {
+        let tx = self.write()?;
+        let mut names = read_sync_catalog(&tx)?;
+        let previous_size = names.len();
+        for (&id, name) in local {
+            if rules.catalog_item_visible(id) && bundled.get(&id) != Some(name) {
+                names.entry(id).or_insert_with(|| CatalogName {
+                    revision: UnixMillis(0),
+                    name: Some(name.clone()),
+                });
+            }
+        }
+        if names.len() != previous_size {
+            save_sync_catalog(&tx, &names)?;
+            enqueue(&tx)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn edit_catalog(
+        &mut self,
+        before: &Catalog,
+        after: &Catalog,
+        now: UnixMillis,
+        rules: &Rules,
+    ) -> Result<()> {
+        let tx = self.write()?;
+        let mut names = read_sync_catalog(&tx)?;
+        let ids: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
+        let mut edited = false;
+        for id in ids {
+            if rules.catalog_item_visible(id) && before.get(&id) != after.get(&id) {
+                let revision = names.get(&id).map_or(now, |old| {
+                    UnixMillis(now.0.max(old.revision.0.saturating_add(1)))
+                });
+                names.insert(
+                    id,
+                    CatalogName {
+                        revision,
+                        name: after.get(&id).cloned(),
+                    },
+                );
+                edited = true;
+            }
+        }
+        if edited {
+            save_sync_catalog(&tx, &names)?;
+            enqueue(&tx)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn apply_synced_catalog(&self, names: &mut Catalog, rules: &Rules) -> Result<()> {
+        for (id, entry) in read_sync_catalog(&self.conn)? {
+            if rules.catalog_item_visible(id) {
+                if let Some(name) = entry.name {
+                    names.insert(id, name);
+                } else {
+                    names.remove(&id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn defer_sync(&mut self, generation: i64, now: UnixMillis) -> Result<()> {
         let tx = self.write()?;
         tx.execute(
@@ -519,6 +617,17 @@ impl Database {
         remote: &[Account],
         rules: &Rules,
     ) -> Result<(i64, Vec<Account>)> {
+        let (generation, accounts, _) =
+            self.merge_drive_data(remote, &SyncCatalog::new(), rules)?;
+        Ok((generation, accounts))
+    }
+
+    pub(crate) fn merge_drive_data(
+        &mut self,
+        remote: &[Account],
+        catalog: &SyncCatalog,
+        rules: &Rules,
+    ) -> Result<(i64, Vec<Account>, SyncCatalog)> {
         let tx = self.write()?;
         validate_unique(remote)?;
         for incoming in remote {
@@ -535,8 +644,13 @@ impl Database {
         }
         let generation = tx.query_row("SELECT generation FROM sync_queue", [], |row| row.get(0))?;
         let accounts = load_accounts(&tx)?;
+        let mut names = read_sync_catalog(&tx)?;
+        if !catalog.is_empty() {
+            merge_catalog(&mut names, catalog, rules);
+            save_sync_catalog(&tx, &names)?;
+        }
         tx.commit()?;
-        Ok((generation, accounts))
+        Ok((generation, accounts, names))
     }
 
     pub(crate) fn ensure_sync_pending(&mut self, generation: i64) -> Result<()> {
@@ -560,6 +674,23 @@ impl Database {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?)
     }
+}
+
+fn read_sync_catalog(conn: &Connection) -> Result<SyncCatalog> {
+    let names: String = conn.query_row(
+        "SELECT names FROM sync_catalog WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(serde_json::from_str(&names)?)
+}
+
+fn save_sync_catalog(conn: &Connection, names: &SyncCatalog) -> Result<()> {
+    conn.execute(
+        "UPDATE sync_catalog SET names=?1 WHERE singleton=1",
+        [serde_json::to_string(names)?],
+    )?;
+    Ok(())
 }
 
 fn enqueue(conn: &Connection) -> Result<()> {

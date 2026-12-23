@@ -155,6 +155,7 @@ pub struct WindowAction {
 
 impl App {
     pub fn new(ctx: &Context, channel: Channel, mobile: bool) -> Self {
+        ctx.set_theme(egui::ThemePreference::Dark);
         let mut style = (*ctx.style()).clone();
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = BG;
@@ -351,67 +352,65 @@ impl App {
                     .inner_margin(Margin::symmetric(11, 7)),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt("tabs")
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let lab = self.real_channel.is_some();
-                            if lab {
-                                ui.colored_label(AMBER, "Modo de pruebas");
-                                if ui.button("Volver a cuentas reales").clicked() {
-                                    self.exit_lab();
-                                    ctx.request_repaint();
-                                    return;
-                                }
+                let bottom = ui.clip_rect().bottom();
+                ui.horizontal_wrapped(|ui| {
+                    let lab = self.real_channel.is_some();
+                    if lab {
+                        ui.colored_label(AMBER, "Modo de pruebas");
+                        if ui.button("Volver a cuentas reales").clicked() {
+                            self.exit_lab();
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                    for (page, title) in TABS {
+                        if (lab && !matches!(page, Page::Accounts | Page::Radar))
+                            || snapshot.is_some_and(|s| !page.visible(&s.config))
+                        {
+                            continue;
+                        }
+                        if ui.selectable_label(page == self.page, title).clicked() {
+                            self.go(page);
+                        }
+                    }
+                    if self.page == Page::Accounts {
+                        let unread = snapshot.map_or(0, |s| s.unread);
+                        let label = if unread > 0 {
+                            format!("Historial {unread}")
+                        } else {
+                            "Historial".into()
+                        };
+                        if ui.selectable_label(self.alert_history, label).clicked() {
+                            self.alert_history = !self.alert_history;
+                            if self.alert_history {
+                                self.send(Command::ReadNotifications);
                             }
-                            for (page, title) in TABS {
-                                if (lab && !matches!(page, Page::Accounts | Page::Radar))
-                                    || snapshot.is_some_and(|s| !page.visible(&s.config))
-                                {
-                                    continue;
-                                }
-                                if ui.selectable_label(page == self.page, title).clicked() {
-                                    self.go(page);
-                                }
-                            }
-                            if self.page == Page::Accounts {
-                                let unread = snapshot.map_or(0, |s| s.unread);
-                                let label = if unread > 0 {
-                                    format!("Historial {unread}")
-                                } else {
-                                    "Historial".into()
-                                };
-                                if ui.selectable_label(self.alert_history, label).clicked() {
-                                    self.alert_history = !self.alert_history;
-                                    if self.alert_history {
-                                        self.send(Command::ReadNotifications);
-                                    }
-                                }
-                            }
-                            if lab {
-                                return;
-                            }
-                            ui.separator();
-                            let hide_paste = snapshot.is_some_and(|s| {
-                                s.config.auto_listen && s.config.smart_paste && s.clipboard_ready
-                            });
-                            if !hide_paste && ui.button("Pegar").clicked() {
-                                self.open_capture();
-                            }
-                            if snapshot.is_some_and(|state| state.importing) {
-                                ui.add(egui::Spinner::new().size(13.0));
-                            }
-                            let (label, color) =
-                                drive(snapshot.map_or(Status::Offline, |s| s.drive));
-                            if ui.button(RichText::new(label).color(color)).clicked() {
-                                self.go(Page::Settings);
-                                if let Some(s) = snapshot {
-                                    sheets::open_drive_settings(self, &s.config);
-                                }
-                            }
-                        })
+                        }
+                    }
+                    if lab {
+                        return;
+                    }
+                    ui.separator();
+                    let hide_paste = snapshot.is_some_and(|s| {
+                        s.config.auto_listen && s.config.smart_paste && s.clipboard_ready
                     });
+                    if !hide_paste && ui.button("Pegar").clicked() {
+                        self.open_capture();
+                    }
+                    if snapshot.is_some_and(|state| state.importing) {
+                        ui.add(egui::Spinner::new().size(13.0));
+                    }
+                    let (label, color) = drive(snapshot.map_or(Status::Offline, |s| s.drive));
+                    if ui.button(RichText::new(label).color(color)).clicked() {
+                        self.go(Page::Settings);
+                        if let Some(s) = snapshot {
+                            sheets::open_drive_settings(self, &s.config);
+                        }
+                    }
+                });
+                if ui.min_rect().bottom() > bottom {
+                    ctx.request_repaint();
+                }
             });
     }
 
@@ -518,7 +517,8 @@ fn drive(status: Status) -> (&'static str, Color32) {
         Status::Offline => ("Drive · Sin conexión", MUTED),
         Status::Pendiente => ("Drive · Pendiente", AMBER),
         Status::Conectada => ("Drive · Conectado", GREEN),
-        Status::Conectando | Status::Sincronizando => ("Drive · Sincronizando", AMBER),
+        Status::Conectando => ("Drive · Conectando", AMBER),
+        Status::Sincronizando => ("Drive · Sincronizando", AMBER),
         Status::ErrorPermisos => ("Drive · Reconectar", AMBER),
     }
 }

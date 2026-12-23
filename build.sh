@@ -10,7 +10,7 @@ linux_build() {
 }
 
 linux_appimage() (
-  local architecture package appdir tool
+  local architecture package staging appdir tool temporary=""
   architecture="$(uname -m)"
   package="cokencio-linux-$architecture.AppImage"
   tool="${APPIMAGETOOL:-appimagetool}"
@@ -18,9 +18,10 @@ linux_appimage() (
   if [[ -n "${APPIMAGE_RUNTIME_FILE:-}" ]]; then
     runtime_options=(--runtime-file "$APPIMAGE_RUNTIME_FILE")
   fi
-  appdir="$(mktemp -d "$CARGO_TARGET_DIR/cokencio-appdir.XXXXXX")"
-  trap 'rm -rf -- "$appdir"' EXIT
-  chmod 755 "$appdir"
+  staging="$(mktemp -d "$CARGO_TARGET_DIR/cokencio-appdir.XXXXXX")"
+  appdir="$staging/AppDir"
+  trap 'rm -rf -- "$staging"; [[ -z "$temporary" ]] || rm -- "$temporary"' EXIT
+  mkdir -m 755 "$appdir"
   install -Dm755 dist/cokencio "$appdir/usr/bin/cokencio"
   install -Dm644 -t "$appdir/defaults" \
     defaults/config.example.json defaults/catalogo_es_mx.json defaults/reglas_juego.json
@@ -49,7 +50,11 @@ EOF
     "PNG32:$appdir/mx.cokencio.app.png"
   ARCH="$architecture" "$tool" --no-appstream \
     --mksquashfs-opt=-processors --mksquashfs-opt="$CARGO_BUILD_JOBS" \
-    "${runtime_options[@]}" "$appdir" "dist/$package"
+    "${runtime_options[@]}" "$appdir" "$staging/$package"
+  temporary="$(mktemp "dist/.$package.XXXXXX")"
+  install -m755 "$staging/$package" "$temporary"
+  mv -f -- "$temporary" "dist/$package"
+  temporary=""
   (cd dist && sha256sum "$package" > "$package.sha256")
 )
 

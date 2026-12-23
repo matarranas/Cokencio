@@ -306,6 +306,17 @@ impl OAuthClient {
         &self,
         open_browser: impl FnOnce(&Url) -> Result<()>,
     ) -> Result<()> {
+        self.authorize_desktop_until(open_browser, std::future::pending())
+            .await
+            .map(|_| ())
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    pub(crate) async fn authorize_desktop_until(
+        &self,
+        open_browser: impl FnOnce(&Url) -> Result<()>,
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<bool> {
         use tokio::{
             io::{AsyncBufReadExt, AsyncWriteExt},
             net::TcpListener,
@@ -315,8 +326,14 @@ impl OAuthClient {
         let redirect = Url::parse(&format!("http://{}/oauth/callback", listener.local_addr()?))
             .map_err(|_| Error::Invalid("dirección de retorno local inválida"))?;
         let authorization = self.begin(redirect.clone())?;
+        tokio::pin!(cancel);
+        tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(false),
+            _ = std::future::ready(()) => {}
+        }
         open_browser(&authorization.url)?;
-        timeout(Duration::from_secs(180), async {
+        let wait_for_callback = timeout(Duration::from_secs(180), async {
             loop {
                 let (mut stream, _) = listener.accept().await?;
                 let request = timeout(Duration::from_secs(3), async {
@@ -325,24 +342,44 @@ impl OAuthClient {
                     let mut line = String::new();
                     reader.read_line(&mut line).await?;
                     Ok::<_, std::io::Error>(line)
-                }).await;
-                let Ok(Ok(request)) = request else { continue; };
+                })
+                .await;
+                let Ok(Ok(request)) = request else {
+                    continue;
+                };
                 let mut parts = request.split_ascii_whitespace();
                 let callback = match (parts.next(), parts.next()) {
-                    (Some("GET"), Some(path)) if path.starts_with("/oauth/callback?") => redirect.join(path).ok(),
+                    (Some("GET"), Some(path)) if path.starts_with("/oauth/callback?") => {
+                        redirect.join(path).ok()
+                    }
                     _ => None,
                 };
-                let Some(callback) = callback.filter(|url| authorization.matches_callback(url)) else {
+                let Some(callback) = callback.filter(|url| authorization.matches_callback(url))
+                else {
                     let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await;
                     continue;
                 };
-                let result = self.finish(authorization, &callback).await;
-                let body = if result.is_ok() { "Drive conectado. Vuelve a Cokencio." } else { "No se pudo conectar Drive. Vuelve a Cokencio." };
-                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
-                let _ = stream.write_all(reply.as_bytes()).await;
-                return result;
+                return Ok::<_, Error>((stream, callback));
             }
-        }).await.map_err(|_| Error::Permission)?
+        });
+        let (mut stream, callback) = tokio::select! {
+            biased;
+            _ = &mut cancel => return Ok(false),
+            result = wait_for_callback => result.map_err(|_| Error::AuthorizationTimeout)??,
+        };
+        let result = self.finish(authorization, &callback).await;
+        let body = if result.is_ok() {
+            "Drive conectado. Vuelve a Cokencio."
+        } else {
+            "No se pudo conectar Drive. Vuelve a Cokencio."
+        };
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+        result.map(|()| true)
     }
 }
 
@@ -445,6 +482,31 @@ mod tests {
         let cached = tokens.cached_access().unwrap();
         assert_eq!(cached.token.as_str(), "fixture");
         assert!(cached.until > Instant::now());
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[tokio::test]
+    async fn desktop_login_can_be_cancelled_without_waiting_for_google() {
+        let client = OAuthClient::new("test".into(), None, Arc::new(Stub)).unwrap();
+        assert!(!client
+            .authorize_desktop_until(
+                |_| panic!("el navegador no debe abrirse"),
+                std::future::ready(())
+            )
+            .await
+            .unwrap());
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        assert!(!client
+            .authorize_desktop_until(
+                |url| {
+                    assert_eq!(url.host_str(), Some("accounts.google.com"));
+                    cancel.send(()).unwrap();
+                    Ok(())
+                },
+                async { cancelled.await.unwrap() },
+            )
+            .await
+            .unwrap());
     }
 
     #[cfg(target_os = "linux")]

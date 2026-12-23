@@ -5,7 +5,10 @@ pub use oauth::{Authorization, OAuthClient, TokenVault};
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use oauth::NativeVault;
 
-use crate::{utc_now, Database, Error, Result};
+use crate::{
+    database::{merge_catalog, SyncCatalog},
+    utc_now, Database, Error, Result,
+};
 use cokencio_domain::{Account, Rules, Tag};
 use reqwest::{header, Client, Response, Url};
 use serde::{Deserialize, Serialize};
@@ -41,6 +44,8 @@ pub enum Status {
 struct RemoteState {
     format: u32,
     accounts: Vec<Account>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    catalog: SyncCatalog,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +68,7 @@ struct DriveFile {
 struct RemoteFile {
     file: DriveFile,
     accounts: Vec<Account>,
+    catalog: SyncCatalog,
 }
 
 pub struct DriveSync {
@@ -122,20 +128,31 @@ impl DriveSync {
     pub async fn connect_desktop(
         &self,
         open_browser: impl FnOnce(&Url) -> Result<()>,
-    ) -> Result<()> {
+        cancel: impl std::future::Future<Output = ()>,
+    ) -> Result<bool> {
         let _flight = self.flight.lock().await;
-        self.status.send_replace(Status::Conectando);
-        let result = async {
-            self.oauth.authorize_desktop(open_browser).await?;
-            self.request_upload().await?;
-            Ok(())
+        let previous = self.status.send_replace(Status::Conectando);
+        match self
+            .oauth
+            .authorize_desktop_until(open_browser, cancel)
+            .await
+        {
+            Ok(false) => {
+                self.status.send_replace(previous);
+                Ok(false)
+            }
+            Ok(true) => {
+                self.enabled.store(true, Ordering::Relaxed);
+                let result = self.request_upload().await;
+                self.update_status(&result);
+                result.map(|()| true)
+            }
+            Err(error) => {
+                let result = Err(error);
+                self.update_status(&result);
+                result.map(|()| false)
+            }
         }
-        .await;
-        if result.is_ok() {
-            self.enabled.store(true, Ordering::Relaxed);
-        }
-        self.update_status(&result);
-        result
     }
 
     pub async fn disconnect(&self) -> Result<()> {
@@ -238,6 +255,7 @@ impl DriveSync {
             .min_by_key(|backup| &backup.file.id)
             .map(|backup| backup.file.id.as_str());
         let mut merged: BTreeMap<Tag, Account> = BTreeMap::new();
+        let mut catalog = SyncCatalog::new();
         for account in files.iter().flat_map(|file| &file.accounts) {
             let tag = account.capture.tag();
             let account = match merged.get(tag) {
@@ -246,13 +264,17 @@ impl DriveSync {
             };
             merged.insert(tag.clone(), account);
         }
+        for file in &files {
+            merge_catalog(&mut catalog, &file.catalog, &self.rules);
+        }
         let path = self.database.clone();
         let rules = self.rules.clone();
         let remote: Vec<_> = merged.into_values().collect();
-        let (revision, accounts, changed) = tokio::task::spawn_blocking(move || {
-            let (revision, accounts) = Database::open(path)?.merge_for_sync(&remote, &rules)?;
-            let changed = accounts != remote;
-            Ok::<_, Error>((revision, accounts, changed))
+        let (revision, accounts, catalog, changed) = tokio::task::spawn_blocking(move || {
+            let (revision, accounts, names) =
+                Database::open(path)?.merge_drive_data(&remote, &catalog, &rules)?;
+            let changed = accounts != remote || names != catalog;
+            Ok::<_, Error>((revision, accounts, names, changed))
         })
         .await??;
         *generation = Some(revision);
@@ -269,6 +291,7 @@ impl DriveSync {
                 RemoteState {
                     format: REMOTE_FORMAT,
                     accounts,
+                    catalog,
                 },
             )
             .await?;
@@ -326,6 +349,7 @@ impl DriveSync {
                 files.push(RemoteFile {
                     file,
                     accounts: state.accounts,
+                    catalog: state.catalog,
                 });
             }
             next = page.next_page_token;
@@ -479,6 +503,51 @@ mod tests {
             writer(second.path().join("test.sqlite"), "second"),
             "second"
         );
+    }
+
+    #[test]
+    fn installed_catalog_aliases_follow_the_same_drive_backup_across_devices() {
+        use cokencio_domain::{Catalog, GameId, UnixMillis};
+        let rules: Rules =
+            serde_json::from_str(include_str!("../../../../defaults/reglas_juego.json")).unwrap();
+        let id = GameId(1_000_001);
+        let base = Catalog::from([(id, "Nombre de plantilla".to_owned())]);
+        let first_catalog = Catalog::from([(id, "Nombre en Fedora".to_owned())]);
+        let directory = tempfile::tempdir().unwrap();
+        let mut first = Database::open(directory.path().join("fedora.sqlite")).unwrap();
+        let mut second = Database::open(directory.path().join("windows.sqlite")).unwrap();
+        first
+            .remember_catalog(&first_catalog, &base, &rules)
+            .unwrap();
+        second.remember_catalog(&base, &base, &rules).unwrap();
+        assert!(first.pending_sync().unwrap().is_some());
+        assert!(second.pending_sync().unwrap().is_none());
+        let (_, _, sent) = first
+            .merge_drive_data(&[], &SyncCatalog::new(), &rules)
+            .unwrap();
+        let encoded = serde_json::to_string(&RemoteState {
+            format: REMOTE_FORMAT,
+            accounts: vec![],
+            catalog: sent,
+        })
+        .unwrap();
+        let received: RemoteState = serde_json::from_str(&encoded).unwrap();
+        second
+            .merge_drive_data(&received.accounts, &received.catalog, &rules)
+            .unwrap();
+        let mut shown = base.clone();
+        second.apply_synced_catalog(&mut shown, &rules).unwrap();
+        assert_eq!(shown, first_catalog);
+        let renamed = Catalog::from([(id, "Nombre en Windows".to_owned())]);
+        second
+            .edit_catalog(&shown, &renamed, UnixMillis(100), &rules)
+            .unwrap();
+        let (_, _, edited) = second
+            .merge_drive_data(&[], &SyncCatalog::new(), &rules)
+            .unwrap();
+        first.merge_drive_data(&[], &edited, &rules).unwrap();
+        first.apply_synced_catalog(&mut shown, &rules).unwrap();
+        assert_eq!(shown, renamed);
     }
 
     #[test]

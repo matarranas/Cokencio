@@ -100,9 +100,9 @@ pub(crate) fn paths() -> Result<Paths> {
         PathBuf::from(path)
     } else {
         let exe = std::env::current_exe()?;
-        std::env::current_dir()?
-            .ancestors()
-            .chain(exe.ancestors().skip(1))
+        exe.ancestors()
+            .skip(1)
+            .chain(std::env::current_dir()?.ancestors())
             .map(|p| p.join("defaults"))
             .find(|path| path.join("config.example.json").is_file())
             .unwrap_or_else(|| PathBuf::from("defaults"))

@@ -680,7 +680,7 @@ dependencies = [
 
 [[package]]
 name = "cokencio-domain"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -689,7 +689,7 @@ dependencies = [
 
 [[package]]
 name = "cokencio-storage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "arboard",
  "axum",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "cokencio-ui"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "android_logger",
  "arboard",
