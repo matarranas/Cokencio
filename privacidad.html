@@ -17,7 +17,7 @@ h1 {line-height: 1.15; } nav {margin-bottom: 2rem; }
 <h2>Datos locales</h2>
 <p>Cokencio procesa las capturas JSON que importas. Guarda datos como la etiqueta de la aldea, su inventario, las mejoras y los temporizadores en una base SQLite de tu dispositivo. Puedes usar esas funciones sin conectar una cuenta.</p>
 <h2>Acceso a Google Drive</h2>
-<p>Si conectas Google, Cokencio solicita acceso únicamente a su carpeta privada de datos de aplicación mediante el permiso <code>drive.appdata</code>. Usa ese permiso para leer y sincronizar entre dispositivos el estado de las aldeas, sus nombres o etiquetas, mejoras, inventario y ajustes asociados a cada aldea. Tus contraseñas se introducen en Google.</p>
+<p>Si conectas Google, Cokencio solicita acceso únicamente a su carpeta privada de datos de aplicación mediante el permiso <code>drive.appdata</code>. Usa ese permiso para leer y sincronizar entre dispositivos el estado de las aldeas, sus nombres o etiquetas, mejoras, inventario, ajustes asociados a cada aldea y nombres personalizados del catálogo. Tus contraseñas se introducen en Google.</p>
 <p>El servicio de acceso de Cokencio, alojado en Cloudflare Workers, transmite a Google durante la solicitud el código de autorización o el token de renovación necesario para la conexión. El servicio no almacena estos valores ni recibe el contenido de las copias de seguridad. Los tokens de renovación se guardan en el almacén de credenciales del dispositivo. Los respaldos se almacenan en tu Google Drive.</p>
 <p>Cokencio usa los datos de Google para proporcionar la sincronización que autorizaste. El proyecto no vende esos datos ni los usa para publicidad.</p>
 <h2>Retirar el acceso y eliminar datos</h2>
