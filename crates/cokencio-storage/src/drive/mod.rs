@@ -188,6 +188,9 @@ impl DriveSync {
         }
         let mut generation = pending.map(|entry| entry.generation);
         let result = self.sync_inner(&mut generation).await;
+        if matches!(result, Err(Error::Permission)) {
+            self.oauth.forget_access_token().await;
+        }
         self.update_status(&result);
         if matches!(result, Err(Error::Unlinked)) {
             self.enabled.store(false, Ordering::Relaxed);

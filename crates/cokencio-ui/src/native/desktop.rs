@@ -50,6 +50,13 @@ impl Device for DesktopDevice {
         path.is_file().then_some(path)
     }
 
+    fn managed_oauth_vault(&self, client_id: &str) -> Option<Arc<dyn TokenVault>> {
+        Some(Arc::new(NativeVault::new(
+            "Cokencio".into(),
+            format!("Drive de Cokencio {client_id}"),
+        )))
+    }
+
     fn open_url(&self, url: &url::Url) -> Result<()> {
         webbrowser::open(url.as_str()).map_err(Error::from)
     }

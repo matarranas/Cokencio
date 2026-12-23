@@ -4,7 +4,11 @@ use rand::{rngs::OsRng, RngCore};
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
 const AUTHORIZATION: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -61,7 +65,9 @@ pub struct OAuthClient {
     http: Client,
     client_id: String,
     client_secret: Option<Zeroizing<String>>,
+    token_endpoint: Url,
     vault: Arc<dyn TokenVault>,
+    access: Mutex<Option<CachedAccess>>,
 }
 
 pub struct Authorization {
@@ -78,6 +84,28 @@ struct WireTokens {
     access_token: String,
     refresh_token: Option<String>,
     scope: Option<String>,
+    expires_in: Option<u64>,
+}
+
+struct Tokens {
+    access: Secret,
+    refresh: Option<Secret>,
+    expires_in: Option<u64>,
+}
+
+struct CachedAccess {
+    token: Secret,
+    until: Instant,
+}
+
+impl Tokens {
+    fn cached_access(&self) -> Option<CachedAccess> {
+        let seconds = self.expires_in?.min(3_600).saturating_sub(60);
+        (seconds > 0).then(|| CachedAccess {
+            token: self.access.clone(),
+            until: Instant::now() + Duration::from_secs(seconds),
+        })
+    }
 }
 
 pub(super) fn random_string() -> Result<String> {
@@ -94,12 +122,45 @@ impl OAuthClient {
         client_secret: Option<Zeroizing<String>>,
         vault: Arc<dyn TokenVault>,
     ) -> Result<Self> {
+        let endpoint =
+            Url::parse(TOKEN).map_err(|_| Error::Invalid("URL de tokens de Google inválida"))?;
+        Self::with_token_endpoint(client_id, client_secret, endpoint, vault)
+    }
+
+    pub fn managed(
+        client_id: String,
+        token_endpoint: &str,
+        vault: Arc<dyn TokenVault>,
+    ) -> Result<Self> {
+        let endpoint = Url::parse(token_endpoint)
+            .map_err(|_| Error::Invalid("URL del servicio de acceso de Cokencio inválida"))?;
+        if endpoint.scheme() != "https"
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(Error::Invalid(
+                "el servicio de acceso de Cokencio requiere una URL HTTPS",
+            ));
+        }
+        Self::with_token_endpoint(client_id, None, endpoint, vault)
+    }
+
+    fn with_token_endpoint(
+        client_id: String,
+        client_secret: Option<Zeroizing<String>>,
+        token_endpoint: Url,
+        vault: Arc<dyn TokenVault>,
+    ) -> Result<Self> {
         if client_id.trim().is_empty() {
             return Err(Error::Invalid("falta el ID del cliente OAuth externo"));
         }
         let http = Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("Cokencio/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|error| super::network_error("Preparar OAuth de Google", &error))?;
@@ -107,7 +168,9 @@ impl OAuthClient {
             http,
             client_id,
             client_secret,
+            token_endpoint,
             vault,
+            access: Mutex::new(None),
         })
     }
 
@@ -131,7 +194,7 @@ impl OAuthClient {
             ("response_type", "code"),
             ("scope", SCOPE),
             ("access_type", "offline"),
-            ("prompt", "consent"),
+            ("prompt", "select_account consent"),
             ("state", state.as_str()),
             ("code_challenge", challenge.as_str()),
             ("code_challenge_method", "S256"),
@@ -146,7 +209,8 @@ impl OAuthClient {
 
     pub async fn finish(&self, authorization: Authorization, callback: &Url) -> Result<()> {
         let code = authorization.validate_callback(callback)?;
-        let (_, refresh) = self
+        let mut cached = self.access.lock().await;
+        let mut tokens = self
             .token([
                 ("grant_type", "authorization_code"),
                 ("code", code.as_str()),
@@ -154,30 +218,44 @@ impl OAuthClient {
                 ("code_verifier", authorization.verifier.as_str()),
             ])
             .await?;
-        let refresh = refresh.ok_or(Error::Permission)?;
-        self.save(refresh).await
+        let refresh = tokens.refresh.take().ok_or(Error::Permission)?;
+        self.save(refresh).await?;
+        *cached = tokens.cached_access();
+        Ok(())
     }
 
     pub async fn disconnect(&self) -> Result<()> {
+        let mut cached = self.access.lock().await;
         let vault = self.vault.clone();
-        tokio::task::spawn_blocking(move || vault.delete()).await?
+        tokio::task::spawn_blocking(move || vault.delete()).await??;
+        *cached = None;
+        Ok(())
     }
 
     pub(super) async fn access_token(&self) -> Result<Zeroizing<String>> {
+        let mut cached = self.access.lock().await;
+        if let Some(current) = cached.as_ref().filter(|entry| entry.until > Instant::now()) {
+            return Ok(current.token.clone());
+        }
         let vault = self.vault.clone();
         let refresh = tokio::task::spawn_blocking(move || vault.load())
             .await??
             .ok_or(Error::Unlinked)?;
-        let (access, rotated) = self
+        let mut tokens = self
             .token([
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh.as_str()),
             ])
             .await?;
-        if let Some(rotated) = rotated {
+        if let Some(rotated) = tokens.refresh.take() {
             self.save(rotated).await?;
         }
-        Ok(access)
+        *cached = tokens.cached_access();
+        Ok(tokens.access)
+    }
+
+    pub(super) async fn forget_access_token(&self) {
+        *self.access.lock().await = None;
     }
 
     async fn save(&self, refresh: Zeroizing<String>) -> Result<()> {
@@ -185,10 +263,7 @@ impl OAuthClient {
         tokio::task::spawn_blocking(move || vault.save(refresh.as_str())).await?
     }
 
-    async fn token<const N: usize>(
-        &self,
-        pairs: [(&str, &str); N],
-    ) -> Result<(Secret, Option<Secret>)> {
+    async fn token<const N: usize>(&self, pairs: [(&str, &str); N]) -> Result<Tokens> {
         let mut form = Vec::from(pairs);
         form.push(("client_id", self.client_id.as_str()));
         if let Some(secret) = &self.client_secret {
@@ -196,7 +271,7 @@ impl OAuthClient {
         }
         let response = self
             .http
-            .post(TOKEN)
+            .post(self.token_endpoint.clone())
             .form(&form)
             .send()
             .await
@@ -218,7 +293,11 @@ impl OAuthClient {
         {
             return Err(Error::Permission);
         }
-        Ok((access, refresh))
+        Ok(Tokens {
+            access,
+            refresh,
+            expires_in: result.expires_in,
+        })
     }
 
     /// Bind before invoking the system browser. The caller controls browser launch.
@@ -321,6 +400,7 @@ mod tests {
             URL_SAFE_NO_PAD.encode(Sha256::digest(authorization.verifier.as_bytes()))
         );
         assert_eq!(params["scope"], SCOPE);
+        assert_eq!(params["prompt"], "select_account consent");
         let mut callback = redirect;
         callback
             .query_pairs_mut()
@@ -332,5 +412,93 @@ mod tests {
         );
         callback.set_port(Some(2001)).unwrap();
         assert!(authorization.validate_callback(&callback).is_err());
+    }
+
+    #[test]
+    fn managed_login_keeps_the_browser_on_google_and_requires_https_for_tokens() {
+        let vault = Arc::new(Stub);
+        assert!(
+            OAuthClient::managed("test".into(), "http://localhost/token", vault.clone()).is_err()
+        );
+        let client =
+            OAuthClient::managed("test".into(), "https://login.example.org/token", vault).unwrap();
+        let callback = Url::parse("http://127.0.0.1:2000/oauth/callback").unwrap();
+        assert_eq!(
+            client.begin(callback).unwrap().url.host_str(),
+            Some("accounts.google.com")
+        );
+        assert_eq!(client.token_endpoint.host_str(), Some("login.example.org"));
+        assert!(client.client_secret.is_none());
+    }
+
+    #[test]
+    fn caches_only_access_tokens_with_enough_remaining_lifetime() {
+        let mut tokens = Tokens {
+            access: Zeroizing::new("fixture".into()),
+            refresh: None,
+            expires_in: None,
+        };
+        assert!(tokens.cached_access().is_none());
+        tokens.expires_in = Some(60);
+        assert!(tokens.cached_access().is_none());
+        tokens.expires_in = Some(3_600);
+        let cached = tokens.cached_access().unwrap();
+        assert_eq!(cached.token.as_str(), "fixture");
+        assert!(cached.until > Instant::now());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requiere autorización interactiva en Google y un servicio de acceso publicado"]
+    async fn managed_sign_in_can_read_drive() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        #[derive(Default)]
+        struct TestVault(std::sync::Mutex<Option<Secret>>);
+
+        impl TokenVault for TestVault {
+            fn load(&self) -> Result<Option<Secret>> {
+                Ok(self.0.lock().map_err(|_| Error::Vault)?.clone())
+            }
+
+            fn save(&self, token: &str) -> Result<()> {
+                *self.0.lock().map_err(|_| Error::Vault)? = Some(Zeroizing::new(token.into()));
+                Ok(())
+            }
+
+            fn delete(&self) -> Result<()> {
+                *self.0.lock().map_err(|_| Error::Vault)? = None;
+                Ok(())
+            }
+        }
+
+        let client = OAuthClient::managed(
+            std::env::var("COKENCIO_LOGIN_CLIENT_ID")?,
+            &std::env::var("COKENCIO_LOGIN_TOKEN_ENDPOINT")?,
+            Arc::new(TestVault::default()),
+        )?;
+        let browser =
+            std::env::var_os("COKENCIO_TEST_BROWSER").unwrap_or_else(|| "xdg-open".into());
+        client
+            .authorize_desktop(|url| {
+                std::process::Command::new(browser)
+                    .arg(url.as_str())
+                    .spawn()?;
+                Ok(())
+            })
+            .await?;
+        let access = client.access_token().await?;
+        client
+            .http
+            .get("https://www.googleapis.com/drive/v3/files")
+            .query(&[
+                ("spaces", "appDataFolder"),
+                ("fields", "nextPageToken"),
+                ("pageSize", "1"),
+            ])
+            .bearer_auth(access.as_str())
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 }

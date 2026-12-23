@@ -53,6 +53,74 @@ EOF
   (cd dist && sha256sum "$package" > "$package.sha256")
 )
 
+auth_image() (
+  local context tool image
+  cargo build --locked --release -p cokencio-storage --features auth-service --bin cokencio-auth
+  context="$(mktemp -d "$CARGO_TARGET_DIR/cokencio-auth-image.XXXXXX")"
+  trap 'rm -rf -- "$context"' EXIT
+  tool="${COKENCIO_CONTAINER_TOOL:-podman}"
+  image="${COKENCIO_AUTH_IMAGE:-cokencio-auth:local}"
+  install -m755 "$CARGO_TARGET_DIR/release/cokencio-auth" "$context/cokencio-auth"
+  "$tool" build --tag "$image" --file - "$context" <<'EOF'
+FROM registry.fedoraproject.org/fedora-minimal:45
+COPY cokencio-auth /usr/local/bin/cokencio-auth
+USER 65532:65532
+ENV COKENCIO_AUTH_BIND=0.0.0.0
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/cokencio-auth"]
+EOF
+)
+
+auth_worker() {
+  local staging bindgen
+  staging="$CARGO_TARGET_DIR/auth-worker"
+  bindgen="${COKENCIO_WASM_BINDGEN:-wasm-bindgen}"
+  mkdir -p "$staging/src"
+  install -m644 crates/cokencio-storage/src/drive/cloudflare.rs "$staging/src/lib.rs"
+  install -m644 crates/cokencio-storage/src/drive/relay.rs "$staging/src/relay.rs"
+  cat > "$staging/Cargo.toml" <<'EOF'
+[package]
+name = "cokencio-auth-worker"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_urlencoded = "0.7"
+url = "2"
+wasm-bindgen = "=0.2.130"
+worker = "=0.9.0"
+zeroize = "1"
+EOF
+  if [[ ! -f "$staging/Cargo.lock" ]]; then
+    cargo generate-lockfile --manifest-path "$staging/Cargo.toml"
+  fi
+  cargo build --locked --release --target wasm32-unknown-unknown --manifest-path "$staging/Cargo.toml"
+  "$bindgen" --target web --out-dir "$staging/pkg" \
+    "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/cokencio_auth_worker.wasm"
+  cat > "$staging/index.mjs" <<'EOF'
+import module from "./pkg/cokencio_auth_worker_bg.wasm";
+import { fetch as handle, initSync } from "./pkg/cokencio_auth_worker.js";
+
+initSync({ module });
+export default { fetch: handle };
+EOF
+  cat > "$staging/wrangler.toml" <<'EOF'
+name = "cokencio-auth"
+main = "index.mjs"
+compatibility_date = "2026-12-22"
+workers_dev = true
+preview_urls = false
+
+[observability]
+enabled = false
+EOF
+}
+
 install_launcher() {
   local applications="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
   local exe="$PWD/dist/cokencio" escaped
@@ -110,6 +178,12 @@ case "${1:-test}" in
     linux_build
     linux_appimage
     ;;
+  auth-image)
+    auth_image
+    ;;
+  auth-worker)
+    auth_worker
+    ;;
   run)
     cargo fmt --all -- --check
     cargo test --release --workspace
@@ -158,7 +232,7 @@ PY
     install -Dm644 "$CARGO_TARGET_DIR/$apk_profile/apk/cokencio.apk" dist/cokencio.apk
     ;;
   *)
-    printf '%s\n' 'Uso: build.sh [run|test|check|linux|linux-appimage|launcher|windows|android-lib|android]' >&2
+    printf '%s\n' 'Uso: build.sh [run|test|check|linux|linux-appimage|auth-image|auth-worker|launcher|windows|android-lib|android]' >&2
     exit 2
     ;;
 esac

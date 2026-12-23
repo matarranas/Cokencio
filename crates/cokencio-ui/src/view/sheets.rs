@@ -2066,12 +2066,16 @@ fn settings_form(app: &mut App, ui: &mut Ui, s: &Snapshot) {
                         let reconnect = s.config.sync.enabled && matches!(s.drive,
                             cokencio_storage::drive::Status::ErrorPermisos | cokencio_storage::drive::Status::Offline);
                         if configured && (!s.config.sync.enabled || reconnect) && !busy
-                            && ui.button(if reconnect { "Reconectar" } else { "Conectar" }).clicked() {
+                            && ui.button(if reconnect { "Reconectar con Google" } else { "Conectar con Google" }).clicked() {
                             app.send(Command::ConnectDrive);
                         }
                         if s.config.sync.enabled && ui.button("Desconectar").clicked() {
                             app.send(Command::DisconnectDrive);
                         }
+                        ui.hyperlink_to(
+                            "Privacidad",
+                            "https://matarranas.github.io/Cokencio/privacidad.html",
+                        );
                     });
                     if app.mobile {
                         ui.collapsing("OAuth", |ui| {
@@ -2088,11 +2092,7 @@ fn settings_form(app: &mut App, ui: &mut Ui, s: &Snapshot) {
                                 app.dialog = Some(Dialog::File { path: String::new(), kind: FileKind::OAuth });
                             }
                         };
-                        if configured {
-                            ui.collapsing("Cliente OAuth", |ui| load_client(app, ui));
-                        } else {
-                            load_client(app, ui);
-                        }
+                        ui.collapsing("Configuración avanzada", |ui| load_client(app, ui));
                     }
                 });
             }

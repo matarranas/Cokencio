@@ -28,6 +28,9 @@ pub trait Device: Send + Sync {
     fn bundled_oauth_client(&self) -> Option<PathBuf> {
         None
     }
+    fn managed_oauth_vault(&self, _client_id: &str) -> Option<Arc<dyn TokenVault>> {
+        None
+    }
     fn open_url(&self, url: &Url) -> Result<()>;
     fn copy(&self, text: &str, html: Option<&str>) -> Result<()>;
 }
@@ -1546,9 +1549,20 @@ fn create_drive(
             .map(|path| DesktopOAuthClient::load(&path))
             .transpose()?
     };
-    let oauth = registration
-        .map(|client| OAuthClient::new(client.id, client.secret, device.vault()).map(Arc::new))
-        .transpose()?;
+    let oauth = if let Some(client) = registration {
+        Some(OAuthClient::new(client.id, client.secret, device.vault())?)
+    } else if let (Some(id), Some(endpoint)) = (
+        option_env!("COKENCIO_LOGIN_CLIENT_ID"),
+        option_env!("COKENCIO_LOGIN_TOKEN_ENDPOINT"),
+    ) {
+        device
+            .managed_oauth_vault(id)
+            .map(|vault| OAuthClient::managed(id.into(), endpoint, vault))
+            .transpose()?
+    } else {
+        None
+    }
+    .map(Arc::new);
     let drive = oauth
         .as_ref()
         .map(|oauth| DriveSync::new(db_path.to_owned(), rules.clone(), oauth.clone()).map(Arc::new))

@@ -89,17 +89,17 @@ Reejecutar el programa avisa a la instancia del perfil actual. Para invocarla co
 
 ## Google Drive
 
-Para sincronizar entre equipos de escritorio, usa **Ajustes → Datos y Drive → Google Drive → Conectar** y autoriza la misma cuenta de Google en cada equipo.
+Para sincronizar entre equipos de escritorio, usa **Ajustes → Datos y Drive → Google Drive → Conectar con Google** y autoriza la misma cuenta de Google en cada equipo.
 
 Cada instalación actualizada guarda sus cambios en su propio archivo de la carpeta privada de Drive. Al leer, Cokencio fusiona esos archivos con el respaldo anterior `cokencio_sync.json`. Actualiza Cokencio en todos tus equipos para que reciban los cambios escritos con este formato.
 
 Drive sube los cambios pendientes, como nuevas capturas, ediciones y mejoras terminadas. En reposo consulta si hay cambios de otros equipos una vez por minuto y mantiene el indicador en **Conectado** mientras la conexión funcione.
 
-El responsable de la distribución prepara el cliente OAuth una vez.
+El responsable de la distribución prepara el cliente OAuth una vez. Para distribuir el botón **Conectar con Google**, genera el servicio con `./build.sh auth-worker`. Este comando requiere el target de Rust `wasm32-unknown-unknown` y `wasm-bindgen` 0.2.130. Despliega con Wrangler desde `/tmp/cokencio-target/auth-worker` y configura `COKENCIO_OAUTH_CLIENT_ID` y `COKENCIO_OAUTH_CLIENT_SECRET` en el servicio. Para compilar los paquetes de escritorio, proporciona el ID público en `COKENCIO_LOGIN_CLIENT_ID` y la URL HTTPS de `/token` en `COKENCIO_LOGIN_TOKEN_ENDPOINT`. La credencial permanece en el servidor y el navegador hace la autorización en Google. La versión publicada 0.1.0 usa la configuración manual.
 
 1. Crea un proyecto en Google Cloud y habilita la **API de Google Drive**. [API de Google Drive](https://console.cloud.google.com/apis/library/drive.googleapis.com)
 2. Configura la pantalla de consentimiento. Usa audiencia **Externa** para cuentas personales y agrega tu cuenta como usuario de prueba mientras el proyecto esté en modo de prueba. Añade el permiso `https://www.googleapis.com/auth/drive.appdata` en **Acceso a datos**. [Guía de consentimiento](https://developers.google.com/workspace/guides/configure-oauth-consent) · [Carpeta privada de la aplicación](https://developers.google.com/workspace/drive/api/guides/appdata)
-3. Crea un cliente de tipo **Aplicación de escritorio** y descarga su JSON. Para probarlo en tu equipo, usa **Cargar cliente OAuth de escritorio** en Cokencio e indica la ruta al JSON. Cokencio conserva el secreto importado en el almacén de credenciales del sistema y abre el navegador para autorizar la conexión. [Google OAuth para escritorio](https://developers.google.com/identity/protocols/oauth2/native-app)
+3. Crea un cliente de tipo **Aplicación de escritorio** y descarga su JSON. Para una prueba local, abre **Configuración avanzada → Cargar cliente OAuth de escritorio** e indica la ruta al JSON. Cokencio conserva la credencial importada en el almacén de credenciales del sistema y abre el navegador para autorizar la conexión. [Google OAuth para escritorio](https://developers.google.com/identity/protocols/oauth2/native-app)
 4. Para una instalación local o administrada de escritorio, puedes colocar la configuración del cliente autorizado junto al ejecutable con el nombre `client_secret_cokencio.json`. Mantén ese archivo y los tokens fuera del repositorio y de las descargas públicas. Las instalaciones administradas también pueden usar `COKENCIO_OAUTH_CLIENT_ID` y `COKENCIO_OAUTH_CLIENT_SECRET`. [Buenas prácticas de credenciales OAuth](https://developers.google.com/identity/protocols/oauth2/resources/best-practices#handle-client-credentials-securely)
 
 El modo **Prueba** con audiencia externa sirve para comprobar la conexión. Google caduca a los siete días los tokens de renovación emitidos en ese modo para Drive. Configura la audiencia para producción antes de ofrecer la sincronización a usuarios finales. [Vigencia de los tokens OAuth](https://developers.google.com/identity/protocols/oauth2#expiration)

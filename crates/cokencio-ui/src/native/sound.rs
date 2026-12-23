@@ -285,3 +285,26 @@ pub fn start(
         })?;
     Ok(sender)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requiere una salida de audio activa"]
+    fn preview_completes_on_the_default_output() -> Result<(), Box<dyn std::error::Error>> {
+        let (reports, result) = mpsc::channel();
+        let sender = start(move |report| {
+            let _ = reports.send(report);
+        })?;
+        sender.send(Sound {
+            tone: Tone::Principal,
+            variant: 0,
+            volume: 8,
+            preview: true,
+            speech: None,
+        })?;
+        result.recv_timeout(Duration::from_secs(6))??;
+        Ok(())
+    }
+}
