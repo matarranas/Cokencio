@@ -479,7 +479,7 @@ fn direct_tabs_render_sixteen_rows_after_paste_and_file_import() {
             "missing account {index}"
         );
     }
-    let (_restore, requests) = std::sync::mpsc::channel();
+    let (restore, requests) = std::sync::mpsc::channel();
     app.desktop(requests, WindowAction::default, true);
     let mut close = RawInput::default();
     close
@@ -491,6 +491,34 @@ fn direct_tabs_render_sixteen_rows_after_paste_and_file_import() {
     let commands = ctx.run(close, |ctx| app.lifecycle(ctx)).viewport_output;
     let commands = &commands[&egui::ViewportId::ROOT].commands;
     assert!(commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(commands.contains(&egui::ViewportCommand::Visible(false)));
+    app.native
+        .as_mut()
+        .expect("desktop integration")
+        .hide_on_minimize = true;
+    let viewport_commands = |app: &mut App, minimized| {
+        let mut input = RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .expect("root viewport")
+            .minimized = minimized;
+        ctx.run(input, |ctx| app.lifecycle(ctx))
+            .viewport_output
+            .remove(&egui::ViewportId::ROOT)
+            .expect("root viewport commands")
+            .commands
+    };
+    restore.send(()).expect("relaunch the application");
+    let reopened = viewport_commands(&mut app, Some(true));
+    assert!(reopened.contains(&egui::ViewportCommand::Visible(true)));
+    assert!(reopened.contains(&egui::ViewportCommand::Minimized(false)));
+    assert!(reopened.contains(&egui::ViewportCommand::Focus));
+    for stale in [Some(true), None, Some(true), Some(false)] {
+        let commands = viewport_commands(&mut app, stale);
+        assert!(!commands.contains(&egui::ViewportCommand::Visible(false)));
+    }
+    let commands = viewport_commands(&mut app, Some(true));
     assert!(commands.contains(&egui::ViewportCommand::Visible(false)));
     let accounts = Database::open(profile.path().join("cokencio.sqlite"))
         .expect("database")

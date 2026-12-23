@@ -115,6 +115,8 @@ struct WindowWake {
     context: Option<egui::Context>,
     #[cfg(target_os = "linux")]
     x11: Option<Arc<x11_tray::Window>>,
+    #[cfg(target_os = "windows")]
+    hwnd: Option<std::num::NonZeroIsize>,
 }
 
 type Wake = Arc<Mutex<WindowWake>>;
@@ -294,6 +296,10 @@ fn show_window(wake: &Wake) {
                 eprintln!("{error}");
             }
         }
+        #[cfg(target_os = "windows")]
+        if let Some(hwnd) = context.hwnd {
+            restore_windows_window(hwnd);
+        }
         if let Some(ctx) = context.context.as_ref() {
             for command in [
                 ViewportCommand::Visible(true),
@@ -303,6 +309,28 @@ fn show_window(wake: &Wake) {
                 ctx.send_viewport_cmd(command);
             }
             ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn restore_windows_window(hwnd: std::num::NonZeroIsize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, IsIconic, ShowWindowAsync, SW_RESTORE, SW_SHOW,
+    };
+
+    let hwnd = hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let mut owner = 0;
+    // A hidden eframe window may not receive redraws. Post the restore to its OS message queue.
+    // Safety: the handle was obtained from eframe and must still belong to this process.
+    unsafe {
+        if GetWindowThreadProcessId(hwnd, &mut owner) != 0 && owner == std::process::id() {
+            let command = if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindowAsync(hwnd, command);
         }
     }
 }
@@ -421,8 +449,23 @@ pub fn run() -> Result<()> {
         "Cokencio",
         options,
         Box::new(move |cc| {
+            #[cfg(target_os = "windows")]
+            let hwnd = {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+                cc.window_handle()
+                    .ok()
+                    .and_then(|handle| match handle.as_raw() {
+                        RawWindowHandle::Win32(handle) => Some(handle.hwnd),
+                        _ => None,
+                    })
+            };
             if let Ok(mut context) = wake.lock() {
                 context.context = Some(cc.egui_ctx.clone());
+                #[cfg(target_os = "windows")]
+                {
+                    context.hwnd = hwnd;
+                }
             }
             let ctx = cc.egui_ctx.clone();
             let channel = runtime::start(
@@ -446,7 +489,7 @@ pub fn run() -> Result<()> {
                         }
                     };
                     #[cfg(target_os = "windows")]
-                    let hide_to_tray = true;
+                    let hide_to_tray = hwnd.is_some();
                     app.desktop(restore, tray_events, hide_to_tray);
                 }
                 Err(error) => {

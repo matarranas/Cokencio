@@ -145,6 +145,8 @@ struct Desktop {
     quitting: bool,
     hidden: bool,
     hide_to_tray: bool,
+    hide_on_minimize: bool,
+    was_minimized: bool,
 }
 
 #[derive(Default)]
@@ -207,6 +209,8 @@ impl App {
             quitting: false,
             hidden: false,
             hide_to_tray,
+            hide_on_minimize: cfg!(target_os = "windows"),
+            was_minimized: false,
         });
     }
 
@@ -312,8 +316,12 @@ impl App {
         } else if !native.quitting {
             let (closing, minimized) = ctx.input(|i| {
                 let viewport = i.viewport();
-                (viewport.close_requested(), viewport.minimized == Some(true))
+                (viewport.close_requested(), viewport.minimized)
             });
+            let just_minimized = minimized == Some(true) && !native.was_minimized;
+            if let Some(minimized) = minimized {
+                native.was_minimized = minimized;
+            }
             if closing {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
@@ -325,7 +333,7 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::Focus);
             } else if !native.hidden
                 && native.hide_to_tray
-                && (closing || cfg!(target_os = "windows") && minimized)
+                && (closing || native.hide_on_minimize && just_minimized)
             {
                 native.hidden = true;
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
