@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="es-MX">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Política de privacidad · Cokencio</title>
+<link rel="icon" href="cokencio.png" type="image/png">
+<style>
+body {margin: 2rem auto; padding: 0 1rem; max-width: 46rem; font: 1rem/1.6 system-ui, sans-serif; }
+h1 {line-height: 1.15; } nav {margin-bottom: 2rem; }
+</style>
+<body>
+<nav><a href="./">Inicio</a> · <a href="privacidad.html">Privacidad</a> · <a href="condiciones.html">Condiciones</a></nav>
+<main>
+<h1>Política de privacidad</h1>
+
+<p>Actualizada el 22 de diciembre de 2026.</p>
+<h2>Datos locales</h2>
+<p>Cokencio procesa las capturas JSON que importas. Guarda datos como la etiqueta de la aldea, su inventario, las mejoras y los temporizadores en una base SQLite de tu dispositivo. Puedes usar esas funciones sin conectar una cuenta.</p>
+<h2>Acceso a Google Drive</h2>
+<p>Si conectas Google, Cokencio solicita acceso únicamente a su carpeta privada de datos de aplicación mediante el permiso <code>drive.appdata</code>. Usa ese permiso para leer y sincronizar entre dispositivos el estado de las aldeas, sus nombres o etiquetas, mejoras, inventario y ajustes asociados a cada aldea. Tus contraseñas se introducen en Google.</p>
+<p>El servicio de acceso de Cokencio, alojado en Cloudflare Workers, transmite a Google durante la solicitud el código de autorización o el token de renovación necesario para la conexión. El servicio no almacena estos valores ni recibe el contenido de las copias de seguridad. Los tokens de renovación se guardan en el almacén de credenciales del dispositivo. Los respaldos se almacenan en tu Google Drive.</p>
+<p>Cokencio usa los datos de Google para proporcionar la sincronización que autorizaste. El proyecto no vende esos datos ni los usa para publicidad.</p>
+<h2>Retirar el acceso y eliminar datos</h2>
+<p>Puedes desconectar Drive y retirar el acceso desde las <a href="https://myaccount.google.com/connections">conexiones de tu cuenta de Google</a>. Puedes eliminar los datos sincronizados desde la gestión de aplicaciones de Google Drive. La desconexión conserva las cuentas locales hasta que las elimines en la app.</p>
+<p>Para dudas, abre una consulta en el <a href="https://github.com/matarranas/Cokencio/issues">repositorio de Cokencio</a>. Evita incluir capturas privadas, contraseñas o tokens.</p>
+
+</main>
+</body>
+</html>
